@@ -1,5 +1,6 @@
 import { decorateIcons, getMetadata } from '../../scripts/aem.js';
 import { toggleColorScheme } from '../../scripts/scripts.js';
+import { fetchLocalizedFragment, resolveFragmentMedia } from '../../scripts/locale.js';
 import {
   getLoginUrl,
   getLogoutUrl,
@@ -53,10 +54,11 @@ function closeOnEscape(e) {
 /** Fetch nav plain HTML without section decoration. */
 async function loadNavFragment(path) {
   if (!path?.startsWith('/') || path.startsWith('//')) return null;
-  const resp = await fetch(`${path}.plain.html`);
-  if (!resp.ok) return null;
+  const found = await fetchLocalizedFragment(path);
+  if (!found) return null;
   const container = document.createElement('div');
-  container.innerHTML = await resp.text();
+  container.innerHTML = await found.resp.text();
+  resolveFragmentMedia(container, found.path);
   return container;
 }
 
@@ -242,9 +244,8 @@ function decorateTools(tools) {
  * @param {Element} block The header block element
  */
 export default async function decorate(block) {
-  const navPath = getMetadata('nav')
-    ? new URL(getMetadata('nav'), window.location).pathname
-    : '/nav';
+  const { pathname, hash } = new URL(getMetadata('nav') || '/nav', window.location);
+  const navPath = `${pathname}${hash}`;
   const fragment = await loadNavFragment(navPath);
   if (!fragment) return;
 
