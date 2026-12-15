@@ -1,5 +1,5 @@
 import {
-  buildBlock, decorateBlock, loadBlock, toCamelCase, toClassName,
+  toCamelCase, toClassName,
 } from '../../scripts/aem.js';
 
 function isUE() {
@@ -371,22 +371,11 @@ async function replaceWithThankYou(form, confirmationPath) {
   const block = form.closest('.block');
   if (!block) return false;
 
-  const link = document.createElement('a');
-  link.href = path;
-
-  const fragmentBlock = buildBlock('fragment', [[link]]);
-  const tmp = document.createElement('div');
-  tmp.setAttribute('hidden', '');
-  tmp.appendChild(fragmentBlock);
-  block.parentElement.appendChild(tmp);
-
   try {
-    decorateBlock(fragmentBlock);
-    await loadBlock(fragmentBlock);
-
-    const hasContent = fragmentBlock.querySelector('.section');
-    if (hasContent) {
-      block.replaceChildren(...fragmentBlock.childNodes);
+    const { loadFragment } = await import('../fragment/fragment.js');
+    const fragment = await loadFragment(path);
+    if (fragment?.querySelector('.section')) {
+      block.replaceChildren(...fragment.childNodes);
       return true;
     }
     return false;
@@ -394,8 +383,6 @@ async function replaceWithThankYou(form, confirmationPath) {
     // eslint-disable-next-line no-console
     console.error('Failed to load thank you fragment:', path, error);
     return false;
-  } finally {
-    tmp.remove();
   }
 }
 
