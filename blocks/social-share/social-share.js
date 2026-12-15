@@ -1,4 +1,5 @@
-import { createTag, getLocale } from '../../scripts/shared.js';
+import { createTag } from '../../scripts/shared.js';
+import { getLocale } from '../../scripts/locale.js';
 import { fetchPlaceholders } from '../../scripts/placeholders.js';
 
 const FEEDBACK_RESET_MS = 2000;
