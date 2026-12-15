@@ -14,7 +14,7 @@ import {
   getMetadata,
 } from './aem.js';
 
-import { getLocale } from './shared.js';
+import { getLocale } from './locale.js';
 
 if (window.trustedTypes && window.trustedTypes.createPolicy) {
   const innerTT = window.trustedTypes.createPolicy('tt-inner', {
@@ -333,7 +333,7 @@ export function decorateMain(main) {
  * @param {Element} doc The container element
  */
 async function loadEager(doc) {
-  getLocale();
+  document.documentElement.lang = getLocale().lang;
   decorateTemplateAndTheme();
   try {
     if (!localStorage.getItem(COLOR_SCHEME_KEY)) {

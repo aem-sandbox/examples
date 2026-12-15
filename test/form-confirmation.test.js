@@ -42,7 +42,7 @@ describe('form block confirmation', () => {
     }
     vi.stubGlobal('IntersectionObserver', MockObserver);
     vi.stubGlobal('fetch', async (url, opts) => {
-      const href = String(url);
+      const href = String(url).replace(window.location.origin, '');
       if (href === SOURCE) return { ok: true, json: async () => ({ data: FIELDS }) };
       if (href === SUBMIT && opts?.method === 'POST') return { ok: true, text: async () => '' };
       if (href === '/forms/thanks.plain.html') return { ok: true, text: async () => '<div><p>Thank you.</p></div>' };

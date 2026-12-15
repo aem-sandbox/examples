@@ -13,39 +13,24 @@ import {
   loadSections,
 } from '../../scripts/aem.js';
 
-import { getLocale } from '../../scripts/shared.js';
-
-/** Hash that opts out of localizing fragment URLs. */
-const DNT_HASH = '#_dnt';
+import { fetchLocalizedFragment } from '../../scripts/locale.js';
 
 /**
- * Loads a fragment, trying the locale-prefixed path first and falling back to the original.
- * Example: on /de/page, /fragments/nav → tries /de/fragments/nav then /fragments/nav.
- * Append #_dnt to the path to skip localization for a specific fragment.
- * @param {string} path The path to the fragment (may include #_dnt hash)
+ * Loads a fragment, trying the page's locale first. On /de/page, /fragments/nav tries
+ * /de/fragments/nav, then /fragments/nav. Append #_dnt to load the path as authored.
+ * See scripts/locale.js.
+ * @param {string} path The path to the fragment (may include #_dnt)
  * @returns {Promise<HTMLElement>} The root element of the fragment
  */
 export async function loadFragment(path) {
   if (path && path.startsWith('/') && !path.startsWith('//')) {
-    const dnt = path.includes(DNT_HASH);
-    const cleanPath = path.replace(DNT_HASH, '').replace(/#$/, '');
-
-    const { prefix } = getLocale();
-    const localizedPath = (!dnt && prefix) ? `${prefix}${cleanPath}` : cleanPath;
-
-    let resp = await fetch(`${localizedPath}.plain.html`);
-    let resolvedPath = localizedPath;
-    if (!resp.ok && prefix && !dnt) {
-      // eslint-disable-next-line no-console
-      console.log('Fragment not found for localized path: %s', localizedPath);
-      resp = await fetch(`${cleanPath}.plain.html`);
-      resolvedPath = cleanPath;
-    }
-
-    if (resp.ok) {
+    const found = await fetchLocalizedFragment(path);
+    if (found) {
+      const { resp, path: resolvedPath } = found;
       const main = document.createElement('main');
       main.innerHTML = await resp.text();
 
+      // reset base path for media to fragment base
       const resetAttributeBase = (tag, attr) => {
         main.querySelectorAll(`${tag}[${attr}^="./media_"]`).forEach((elem) => {
           const base = new URL(resolvedPath, window.location);
