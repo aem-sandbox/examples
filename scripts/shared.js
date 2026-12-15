@@ -52,22 +52,23 @@ export function getBlockContext(block) {
 
 export const QUERY_INDEX_PAGE_SIZE = 500;
 
+function toTimestamp(value) {
+  const normalized = String(value ?? '').trim();
+  if (!normalized) return NaN;
+  const numeric = /^[0-9]+(?:\.[0-9]+)?$/.test(normalized);
+  const number = Number(normalized);
+  const timestamp = numeric
+    ? number * (number < 1e12 ? 1000 : 1)
+    : Date.parse(normalized);
+  const date = new Date(timestamp);
+  return date.getFullYear() >= 1970 ? date.getTime() : NaN;
+}
+
 export function formatDate(dateValue) {
-  if (!dateValue) return '';
-  const normalized = String(dateValue).trim();
-  if (!normalized) return '';
+  const timestamp = toTimestamp(dateValue);
+  if (!Number.isFinite(timestamp)) return '';
 
-  let date;
-  if (/^[0-9]+$/.test(normalized)) {
-    const ts = Number(normalized);
-    date = new Date(ts < 1e12 ? ts * 1000 : ts);
-  } else {
-    date = new Date(normalized);
-  }
-
-  if (Number.isNaN(date.getTime()) || date.getFullYear() < 1970) return '';
-
-  return date.toLocaleString('en-US', {
+  return new Date(timestamp).toLocaleString('en-US', {
     year: 'numeric',
     month: 'long',
     day: 'numeric',
@@ -95,16 +96,13 @@ export function isQueryableRow(row) {
   return !robots.includes('noindex');
 }
 
-function toTimestamp(value) {
-  if (!value) return 0;
-  if (/^[0-9]+$/.test(String(value))) return Number(value);
-  const parsed = Date.parse(String(value));
-  return Number.isNaN(parsed) ? 0 : parsed;
+function firstValidTimestamp(values) {
+  return values.map(toTimestamp).find(Number.isFinite) ?? 0;
 }
 
-/** When the document last changed. Republishing a typo fix moves this. */
+/** Last change in milliseconds, falling back to the first valid authored date. */
 export function getContentTimestamp(entry = {}) {
-  return toTimestamp(entry.lastModified || entry.date || entry.publisheddate);
+  return firstValidTimestamp([entry.lastModified, entry.date, entry.publisheddate]);
 }
 
 /**
@@ -112,7 +110,7 @@ export function getContentTimestamp(entry = {}) {
  * wherever the same row shows its date, so the order matches what the reader sees.
  */
 export function getPublishedTimestamp(entry = {}) {
-  return toTimestamp(entry.date || entry.publisheddate || entry.lastModified);
+  return firstValidTimestamp([entry.date, entry.publisheddate, entry.lastModified]);
 }
 
 /**
@@ -127,7 +125,8 @@ export async function fetchQueryIndexBatch(offset, limit, baseUrl = '') {
   const resp = await fetch(url);
   if (!resp.ok) throw new Error(`Query index request failed: ${resp.status}`);
   const json = await resp.json();
-  return { data: json?.data || [], total: Number(json?.total) || 0 };
+  if (!Array.isArray(json?.data)) throw new Error('Invalid query index data');
+  return { data: json.data, total: Number(json.total) || 0 };
 }
 
 export async function fetchQueryIndexPage(offset, limit, baseUrl = '') {

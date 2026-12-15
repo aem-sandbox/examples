@@ -1,9 +1,9 @@
 import { readBlockConfig, toClassName } from '../../scripts/aem.js';
 import {
   createTag,
-  fetchQueryIndexPage,
+  fetchQueryIndexBatch,
   formatDate,
-  getContentTimestamp,
+  getPublishedTimestamp,
   isQueryableRow,
   normalizePath,
   parseKeywords,
@@ -15,16 +15,10 @@ const DEFAULT_LIMIT = 15;
 const SETTING_KEYS = new Set(['view', 'keywords', 'excluded-keywords', 'searchbar', 'limit']);
 
 function parseFilterOptions(value) {
-  if (Array.isArray(value)) {
-    return value
-      .map((v) => String(v).trim())
-      .filter(Boolean)
-      .filter((v) => !/^https?:\/\//i.test(v));
-  }
-  return String(value || '')
-    .split(',')
+  return (Array.isArray(value) ? value : [value])
+    .flatMap((v) => String(v || '').split(','))
     .map((v) => v.trim())
-    .filter(Boolean);
+    .filter((v) => v && !/^https?:\/\//i.test(v));
 }
 
 function parseFilterGroupsFromConfig(config) {
@@ -105,20 +99,28 @@ function isMatch(row, keywords, excluded) {
   );
 }
 
-async function fetchMatchingRows(state, keywords, excluded, query, neededCount) {
-  if (state.rows.length >= neededCount || !state.hasMore) return;
-  const batch = await fetchQueryIndexPage(state.offset, QUERY_INDEX_PAGE_SIZE);
-  state.offset += batch.length;
-  state.hasMore = batch.length === QUERY_INDEX_PAGE_SIZE;
-  batch
-    .filter((row) => isMatch(row, keywords, excluded))
-    .forEach((row) => {
-      if (!state.pathSet.has(row.path)) {
-        state.pathSet.add(row.path);
-        state.rows.push(row);
-      }
-    });
-  await fetchMatchingRows(state, keywords, excluded, query, neededCount);
+async function fetchMatchingRows(state, keywords, excluded, onBatch) {
+  while (state.hasMore) {
+    // One scan owns the offset; query/filter changes only rerender its cached rows.
+    // eslint-disable-next-line no-await-in-loop
+    const { data: batch, total } = await fetchQueryIndexBatch(state.offset, QUERY_INDEX_PAGE_SIZE);
+    if (!Array.isArray(batch)) throw new Error('Invalid query index data');
+    if (!batch.length && total > state.offset) throw new Error('Query index ended before its reported total');
+    state.offset += batch.length;
+    state.hasMore = batch.length > 0 && (total > 0
+      ? state.offset < total
+      : batch.length === QUERY_INDEX_PAGE_SIZE);
+    batch
+      .filter((row) => isMatch(row, keywords, excluded))
+      .forEach((row) => {
+        const path = normalizePath(row.path);
+        if (!state.pathSet.has(path)) {
+          state.pathSet.add(path);
+          state.rows.push(row);
+        }
+      });
+    onBatch();
+  }
 }
 
 function buildResultItem(row, view, filterGroups) {
@@ -133,17 +135,17 @@ function buildResultItem(row, view, filterGroups) {
     content.append(createTag('p', { class: 'search-result-description' }, row.description));
   }
   const author = row.author || row.authors || row.byline || '';
-  const date = row.date || row.publisheddate || row.lastModified;
+  const date = [row.date, row.publisheddate, row.lastModified].map(formatDate).find(Boolean);
   if (author || date) {
     const meta = createTag('p', { class: 'search-result-meta' });
     if (author) meta.append(createTag('span', { class: 'search-result-author' }, String(author)));
     if (author && date) meta.append(createTag('span', { class: 'search-result-meta-sep' }, ' • '));
-    if (date) meta.append(createTag('span', { class: 'search-result-date' }, formatDate(date)));
+    if (date) meta.append(createTag('span', { class: 'search-result-date' }, date));
     content.append(meta);
   }
   link.append(content);
   const li = createTag('li', { class: `search-result ${view === 'cards' ? 'is-card' : 'is-list'}` }, link);
-  li.dataset.time = String(getContentTimestamp(row));
+  li.dataset.time = String(getPublishedTimestamp(row));
   if (filterGroups?.length) {
     filterGroups.forEach((group) => {
       const values = getGroupMatches(row, group);
@@ -156,8 +158,8 @@ function buildResultItem(row, view, filterGroups) {
 function sortByDate(rows, order) {
   const out = [...rows];
   out.sort((a, b) => {
-    const ta = getContentTimestamp(a);
-    const tb = getContentTimestamp(b);
+    const ta = getPublishedTimestamp(a);
+    const tb = getPublishedTimestamp(b);
     return order === 'oldest' ? ta - tb : tb - ta;
   });
   return out;
@@ -242,7 +244,7 @@ function updateFilterCounts(block, filterGroups, rows) {
   block.querySelectorAll('input[data-group]').forEach((input) => {
     const groupKey = input.dataset.group;
     const count = groupCounts.get(groupKey)?.get(input.value) || 0;
-    input.disabled = count === 0;
+    input.disabled = count === 0 && !input.checked;
     const label = block.querySelector(`label[for="${input.id}"]`);
     if (label) label.textContent = `${labelMap.get(groupKey)?.get(input.value) || input.value} (${count})`;
   });
@@ -257,7 +259,8 @@ export default async function decorate(block) {
   const searchBarRaw = Array.isArray(config.searchbar) ? config.searchbar[0] : config.searchbar;
   const searchBarEnabled = String(searchBarRaw || '').trim().toLowerCase() === 'enabled';
   const rawLimit = Array.isArray(config.limit) ? config.limit[0] : config.limit;
-  const pageSize = parseInt(String(rawLimit ?? '').trim(), 10) || DEFAULT_LIMIT;
+  const limit = Number(String(rawLimit ?? '').trim());
+  const pageSize = Number.isSafeInteger(limit) && limit > 0 ? limit : DEFAULT_LIMIT;
   const filterGroups = parseFilterGroupsFromConfig(config);
   const initialQuery = (new URLSearchParams(window.location.search).get('q') || '').trim();
 
@@ -270,6 +273,7 @@ export default async function decorate(block) {
     query: initialQuery,
     sort: 'newest',
     loading: false,
+    error: null,
   };
 
   block.textContent = '';
@@ -282,70 +286,65 @@ export default async function decorate(block) {
   const status = createTag('p', { class: 'search-status', role: 'status', 'aria-live': 'polite' });
   const list = createTag('ul', { class: `search-results search-results-${view}`, id: listId });
   const empty = createTag('p', { class: 'search-empty', hidden: true }, 'No matching results.');
+  const error = createTag('p', { class: 'search-error', role: 'alert', hidden: true });
+  const retry = createTag('button', {
+    type: 'button', class: 'search-retry button primary', hidden: true,
+  }, 'Try again');
   const loadMore = createTag('button', {
     type: 'button',
     class: 'search-load-more search-load-more-hidden button primary',
   }, 'Load More');
-  resultsWrap.append(status, list, loadMore, empty);
+  resultsWrap.append(status, error, retry, list, loadMore, empty);
 
-  async function render() {
+  function render() {
+    const queryRows = state.rows.filter((row) => matchesQuery(row, state.query));
+    const selectedByGroup = getSelectedByGroupFromBlock(block, filterGroups);
+    const filtered = queryRows
+      .filter((row) => rowMatchesFilterGroups(row, selectedByGroup, filterGroups));
+    updateFilterCounts(block, filterGroups, queryRows);
+    const visible = sortByDate(filtered, state.sort).slice(0, state.displayCount);
+
+    // Keep existing result links (and keyboard focus) when a batch changes only the counts.
+    const paths = visible.map((row) => normalizePath(row.path));
+    const currentPaths = [...list.querySelectorAll('a')].map((link) => link.getAttribute('href'));
+    if (paths.length !== currentPaths.length || paths.some((path, i) => path !== currentPaths[i])) {
+      list.replaceChildren(...visible.map((row) => buildResultItem(row, view, filterGroups)));
+    }
+
+    empty.hidden = visible.length > 0 || state.hasMore;
+    error.hidden = !state.error;
+    error.textContent = state.error
+      ? 'Search could not finish loading. Results and counts are incomplete. Try again.'
+      : '';
+    retry.hidden = !state.error;
+
+    const selectedCount = [...selectedByGroup.values()]
+      .reduce((sum, values) => sum + values.length, 0);
+    const queryLabel = state.query ? ` for "${state.query}"` : '';
+    const filterLabel = selectedCount
+      ? ` with ${selectedCount} selected ${selectedCount === 1 ? 'filter' : 'filters'}` : '';
+    const progress = state.loading
+      ? ' Searching index; counts and order are provisional and may change.'
+      : '';
+    const incomplete = state.error ? ' Index incomplete.' : '';
+    status.textContent = `Showing ${visible.length} of ${filtered.length} results${queryLabel}${filterLabel}.${progress}${incomplete}`;
+    loadMore.classList.toggle('search-load-more-hidden', visible.length >= filtered.length);
+  }
+
+  async function loadIndex() {
+    if (state.loading) return;
     state.loading = true;
-    loadMore.disabled = true;
-    loadMore.textContent = 'Loading...';
-
+    state.error = null;
+    render();
     try {
-      const needed = state.displayCount;
-      await fetchMatchingRows(state, keywords, excluded, state.query, needed);
-
-      const sortBy = block.querySelector('select[name="search-sort"]')?.value || state.sort;
-      state.sort = sortBy;
-
-      let filtered = state.rows.filter((row) => matchesQuery(row, state.query));
-      if (filterGroups.length > 0) {
-        const selectedByGroup = getSelectedByGroupFromBlock(block, filterGroups);
-        const matchesFilter = (row) => rowMatchesFilterGroups(row, selectedByGroup, filterGroups);
-        filtered = filtered.filter(matchesFilter);
-        const queryRows = state.rows.filter((row) => matchesQuery(row, state.query));
-        updateFilterCounts(block, filterGroups, queryRows);
-      }
-
-      const sorted = sortByDate(filtered, state.sort);
-      const visible = sorted.slice(0, state.displayCount);
-
-      list.textContent = '';
-      visible.forEach((row) => list.append(buildResultItem(row, view, filterGroups)));
-
-      empty.hidden = visible.length > 0;
-
-      if (state.query) {
-        status.hidden = false;
-        const n = visible.length;
-        const total = filtered.length;
-        status.textContent = `Showing ${n} of ${total} results for "${state.query}".`;
-      } else if (filterGroups.length > 0) {
-        const selectedCount = filterGroups.reduce((sum, g) => {
-          const selected = getSelectedByGroupFromBlock(block, filterGroups).get(g.key) || [];
-          return sum + selected.length;
-        }, 0);
-        status.hidden = false;
-        const filterLabel = selectedCount > 1 ? 'filters' : 'filter';
-        status.textContent = selectedCount
-          ? `Showing ${visible.length} of ${filtered.length} for ${selectedCount} selected ${filterLabel}.`
-          : `Showing all ${filtered.length} results.`;
-      } else {
-        status.hidden = true;
-        status.textContent = '';
-      }
-
-      const hasMoreThanOnePage = filtered.length > pageSize;
-      const hasMoreToShow = visible.length < filtered.length;
-      const mayHaveMoreToFetch = state.hasMore && visible.length >= pageSize;
-      const showLoadMore = hasMoreThanOnePage && (hasMoreToShow || mayHaveMoreToFetch);
-      loadMore.classList.toggle('search-load-more-hidden', !showLoadMore);
+      await fetchMatchingRows(state, keywords, excluded, render);
+    } catch (e) {
+      state.error = e;
+      // eslint-disable-next-line no-console
+      console.error('Search: failed to load query index', e);
     } finally {
-      loadMore.disabled = false;
-      loadMore.textContent = 'Load More';
       state.loading = false;
+      render();
     }
   }
 
@@ -359,30 +358,27 @@ export default async function decorate(block) {
       'aria-label': 'Search',
     });
     form.append(input, createTag('button', { type: 'submit', class: 'button primary' }, 'Search'));
-    form.addEventListener('submit', async (e) => {
+    form.addEventListener('submit', (e) => {
       e.preventDefault();
       state.query = input.value.trim();
-      state.offset = 0;
-      state.hasMore = true;
-      state.rows = [];
-      state.pathSet = new Set();
       state.displayCount = pageSize;
       const url = new URL(window.location.href);
       if (state.query) url.searchParams.set('q', state.query);
       else url.searchParams.delete('q');
       window.history.replaceState({}, '', url);
-      await render();
+      render();
     });
     controls.append(form);
   }
 
   if (filterGroups.length > 0) {
-    const { aside, sortSelect } = buildFilterSidebar(filterGroups, listId, idPrefix, sortSelectId);
-    sortSelect.addEventListener('change', () => {
-      state.sort = sortSelect.value;
+    const { aside } = buildFilterSidebar(filterGroups, listId, idPrefix, sortSelectId);
+    aside.addEventListener('change', (event) => {
+      if (event.target.name === 'search-sort') state.sort = event.target.value;
+      else if (event.target.matches('input[data-group]')) state.displayCount = pageSize;
+      else return;
       render();
     });
-    aside.addEventListener('change', () => render());
     const layout = createTag('div', { class: 'search-layout' });
     layout.append(aside, resultsWrap);
     block.append(controls, layout);
@@ -401,11 +397,11 @@ export default async function decorate(block) {
     block.append(controls, resultsWrap);
   }
 
-  loadMore.addEventListener('click', async () => {
-    if (state.loading) return;
+  loadMore.addEventListener('click', () => {
     state.displayCount += pageSize;
-    await render();
+    render();
   });
 
-  await render();
+  retry.addEventListener('click', loadIndex);
+  await loadIndex();
 }
