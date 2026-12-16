@@ -101,7 +101,8 @@ function isMatch(row, keywords, excluded) {
 
 async function fetchMatchingRows(state, keywords, excluded, onBatch) {
   while (state.hasMore) {
-    // One scan owns the offset; query/filter changes only rerender its cached rows.
+    // Keep loading: later batches may contain matches or newer results.
+    // Queries and filters reuse these rows instead of fetching them again.
     // eslint-disable-next-line no-await-in-loop
     const { data: batch, total } = await fetchQueryIndexBatch(state.offset, QUERY_INDEX_PAGE_SIZE);
     if (!Array.isArray(batch)) throw new Error('Invalid query index data');
@@ -403,5 +404,7 @@ export default async function decorate(block) {
   });
 
   retry.addEventListener('click', loadIndex);
+  // Wait for the full index so counts and sorting are complete when search appears.
+  // EDS keeps this section hidden until decoration finishes, including on slow connections.
   await loadIndex();
 }
